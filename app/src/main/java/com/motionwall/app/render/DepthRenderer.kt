@@ -156,8 +156,8 @@ class DepthRenderer(private val allowIdleSkip: Boolean) : FrameRenderer {
         val k = 1f - exp(-dt * 8f)
         smoothX += (tx - smoothX) * k
         smoothY += (ty - smoothY) * k
-        val swayX = if (sway) 0.12f * sin(t * 0.35f) else 0f
-        val swayY = if (sway) 0.08f * sin(t * 0.27f + 1.1f) else 0f
+        val swayX = if (sway) 0.30f * sin(t * 0.55f) else 0f
+        val swayY = if (sway) 0.20f * sin(t * 0.43f + 1.1f) else 0f
         val ox = (smoothX + swayX).coerceIn(-1f, 1f)
         val oy = (smoothY + swayY).coerceIn(-1f, 1f)
 
@@ -172,7 +172,7 @@ class DepthRenderer(private val allowIdleSkip: Boolean) : FrameRenderer {
         if (!hasImages) return true
 
         val amp = 0.25f + 0.75f * s.intensity
-        val ds = 0.015f + 0.105f * s.depth
+        val ds = 0.05f + 0.25f * s.depth
         val shift = if (m == 1) 0f else amp * ds
         val zoom = 1f + 0.5f * shift + 0.01f
         val va = viewW / viewH.toFloat()

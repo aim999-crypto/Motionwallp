@@ -8,10 +8,10 @@ import android.hardware.SensorManager
 import kotlin.math.asin
 
 /**
- * Converts device tilt into -1..1 values. Uses the rotation-vector sensor (fused gyro + accel +
- * magnetometer) and falls back to the accelerometer. With no motion sensor nothing is registered
- * and the app still works through touch and the cinematic sway. The reference pose slowly
- * re-centres so the effect works whatever angle the phone is held at.
+ * Converts phone movement into -1..1 values.
+ * - Tilt: rotation-vector sensor (fused gyroscope), accelerometer fallback.
+ * - Shake: accelerometer, high-pass filtered, adds a quick push that fades out.
+ * Works with no sensor at all (touch + cinematic sway only).
  */
 class MotionController(context: Context, private val onTilt: (Float, Float) -> Unit) : SensorEventListener {
     private val sm = context.applicationContext.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -20,18 +20,29 @@ class MotionController(context: Context, private val onTilt: (Float, Float) -> U
     private var active = false
     private val matrix = FloatArray(9)
     private val orient = FloatArray(3)
+    private val grav = FloatArray(3)
+    private var gravInit = false
     private var refX = 0f
     private var refY = 0f
     private var hasRef = false
+    private var tiltX = 0f
+    private var tiltY = 0f
+    private var shakeX = 0f
+    private var shakeY = 0f
 
     val available: Boolean get() = rot != null || acc != null
 
     fun start(batterySaver: Boolean = false) {
         if (active) stop()
-        val sensor = rot ?: acc ?: return
+        if (rot == null && acc == null) return
         hasRef = false
+        gravInit = false
+        shakeX = 0f; shakeY = 0f; tiltX = 0f; tiltY = 0f
         val delay = if (batterySaver) SensorManager.SENSOR_DELAY_UI else SensorManager.SENSOR_DELAY_GAME
-        active = sm.registerListener(this, sensor, delay)
+        var ok = false
+        if (rot != null) ok = sm.registerListener(this, rot, delay) || ok
+        if (acc != null) ok = sm.registerListener(this, acc, delay) || ok
+        active = ok
     }
 
     fun stop() {
@@ -39,25 +50,46 @@ class MotionController(context: Context, private val onTilt: (Float, Float) -> U
     }
 
     override fun onSensorChanged(e: SensorEvent) {
-        val xDeg: Float
-        val yDeg: Float
-        if (e.sensor.type == Sensor.TYPE_ROTATION_VECTOR) {
-            val v = if (e.values.size > 4) e.values.copyOf(4) else e.values
-            SensorManager.getRotationMatrixFromVector(matrix, v)
-            SensorManager.getOrientation(matrix, orient)
-            xDeg = Math.toDegrees(orient[2].toDouble()).toFloat()
-            yDeg = Math.toDegrees(orient[1].toDouble()).toFloat()
-        } else {
-            val g = SensorManager.GRAVITY_EARTH
-            xDeg = Math.toDegrees(asin((e.values[0] / g).coerceIn(-1f, 1f).toDouble())).toFloat()
-            yDeg = Math.toDegrees(asin((e.values[1] / g).coerceIn(-1f, 1f).toDouble())).toFloat()
+        when (e.sensor.type) {
+            Sensor.TYPE_ROTATION_VECTOR -> {
+                val v = if (e.values.size > 4) e.values.copyOf(4) else e.values
+                SensorManager.getRotationMatrixFromVector(matrix, v)
+                SensorManager.getOrientation(matrix, orient)
+                updateTilt(
+                    Math.toDegrees(orient[2].toDouble()).toFloat(),
+                    Math.toDegrees(orient[1].toDouble()).toFloat()
+                )
+            }
+            Sensor.TYPE_ACCELEROMETER -> {
+                if (!gravInit) {
+                    grav[0] = e.values[0]; grav[1] = e.values[1]; grav[2] = e.values[2]
+                    gravInit = true
+                }
+                for (i in 0..2) grav[i] = 0.9f * grav[i] + 0.1f * e.values[i]
+                val lx = e.values[0] - grav[0]
+                val ly = e.values[1] - grav[1]
+                shakeX = (shakeX * 0.94f + (-lx) * 0.06f).coerceIn(-1.5f, 1.5f)
+                shakeY = (shakeY * 0.94f + ly * 0.06f).coerceIn(-1.5f, 1.5f)
+                if (rot == null) {
+                    val g = SensorManager.GRAVITY_EARTH
+                    updateTilt(
+                        Math.toDegrees(asin((e.values[0] / g).coerceIn(-1f, 1f).toDouble())).toFloat(),
+                        Math.toDegrees(asin((e.values[1] / g).coerceIn(-1f, 1f).toDouble())).toFloat()
+                    )
+                }
+            }
         }
+        onTilt((tiltX + shakeX).coerceIn(-1.5f, 1.5f), (tiltY + shakeY).coerceIn(-1.5f, 1.5f))
+    }
+
+    private fun updateTilt(xDeg: Float, yDeg: Float) {
         if (!hasRef) { refX = xDeg; refY = yDeg; hasRef = true }
         val dx = wrap(xDeg - refX)
         val dy = wrap(yDeg - refY)
-        refX += dx * 0.004f
-        refY += dy * 0.004f
-        onTilt((dx / RANGE_DEG).coerceIn(-1f, 1f), (dy / RANGE_DEG).coerceIn(-1f, 1f))
+        refX += dx * 0.003f
+        refY += dy * 0.003f
+        tiltX = (dx / RANGE_DEG).coerceIn(-1f, 1f)
+        tiltY = (dy / RANGE_DEG).coerceIn(-1f, 1f)
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -69,7 +101,7 @@ class MotionController(context: Context, private val onTilt: (Float, Float) -> U
     }
 
     companion object {
-        private const val RANGE_DEG = 22f
+        private const val RANGE_DEG = 10f
         fun isAvailable(context: Context): Boolean {
             val sm = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
             return sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR) != null ||
