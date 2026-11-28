@@ -39,7 +39,7 @@ fun GlPreview(entryId: String, mode: Int, settings: MotionSettings, modifier: Mo
         GLSurfaceView(ctx).apply {
             setEGLContextClientVersion(3)
             setRenderer(GlViewRenderer(renderer))
-            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUS
+            renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
             setOnTouchListener { v, e ->
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE ->
