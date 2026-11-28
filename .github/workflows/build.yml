@@ -43,6 +43,19 @@ jobs:
           fi
           test -f settings.gradle.kts || { echo "::error::settings.gradle.kts not found. Upload motionwall-project.zip to the repo root."; exit 1; }
 
+      - name: Apply update.zip if present
+        shell: bash
+        run: |
+          if [ -f update.zip ]; then
+            unzip -q -o update.zip -x '.github/*' '__MACOSX/*'
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git rm -q -f update.zip
+            git add -A
+            git commit -m "Apply update [skip ci]" || true
+            git push || echo "push skipped"
+          fi
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
