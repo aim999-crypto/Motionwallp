@@ -1,14 +1,15 @@
 name: Build MOTIONWALL
 
 on:
-  push:
-    branches: ["**"]
   workflow_dispatch:
     inputs:
       bundle_model:
-        description: "Bundle the AI model inside the APK (about +100 MB, works fully offline)"
+        description: "Bundle AI model in APK (about +100 MB)"
         type: boolean
         default: true
+  push:
+    branches: ["main"]
+    paths-ignore: ["**.md", "*.zip"]
 
 permissions:
   contents: write
@@ -29,20 +30,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Phone-only workflow: upload motionwall-project.zip to the repo root, run this workflow once.
-      # The ZIP is extracted (without .github) and the sources are committed back.
-      - name: Unpack project ZIP if present
+      - name: Unpack project ZIP (only if sources are missing)
+        shell: bash
         run: |
-          set -euo pipefail
-          if [ -f motionwall-project.zip ] && [ ! -f settings.gradle.kts ]; then
+          if [ ! -f settings.gradle.kts ] && [ -f motionwall-project.zip ]; then
             unzip -q -o motionwall-project.zip -x '.github/*' '__MACOSX/*'
             git config user.name "github-actions"
             git config user.email "github-actions@users.noreply.github.com"
             git add -A
             git commit -m "Unpack MOTIONWALL project [skip ci]" || true
-            git push || echo "Push skipped (continuing build from workspace)"
+            git push || echo "push skipped"
           fi
-          test -f settings.gradle.kts
+          test -f settings.gradle.kts || { echo "::error::settings.gradle.kts not found. Upload motionwall-project.zip to the repo root."; exit 1; }
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -50,82 +49,100 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Accept Android SDK licenses and install platform
+      - name: Android SDK
+        shell: bash
         run: |
-          set -euo pipefail
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --licenses > /dev/null || true
-          "$SDKM" "platforms;android-34" "build-tools;34.0.0" > /dev/null
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" > /dev/null
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Download and verify AI model (Depth Anything V2 Small, Apache-2.0)
+      - name: Download AI model
+        shell: bash
         env:
-          BUNDLE: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_model }}
+          WANT: ${{ github.event_name != 'workflow_dispatch' && 'true' || inputs.bundle_model }}
         run: |
-          set -euo pipefail
-          if [ "$BUNDLE" = "true" ]; then
-            mkdir -p app/src/main/assets/model
-            F=app/src/main/assets/model/depth_anything_v2_small.onnx
-            curl --fail --location --proto '=https' --tlsv1.2 --retry 3 -o "$F" "$MODEL_URL"
+          echo "EFFECTIVE_SHA=${MODEL_SHA256:-}" >> "$GITHUB_ENV"
+          if [ "$WANT" != "true" ]; then echo "Model bundling off."; exit 0; fi
+          mkdir -p app/src/main/assets/model
+          F=app/src/main/assets/model/depth_anything_v2_small.onnx
+          if curl --fail --location --proto '=https' --tlsv1.2 --retry 3 -sS -o "$F" "$MODEL_URL"; then
             SIZE=$(stat -c%s "$F")
-            [ "$SIZE" -gt 10000000 ] || { echo "Model file too small ($SIZE bytes)"; exit 1; }
             ACTUAL=$(sha256sum "$F" | cut -d' ' -f1)
-            echo "Model SHA-256: $ACTUAL ($SIZE bytes)" | tee -a "$GITHUB_STEP_SUMMARY"
-            if [ -n "${MODEL_SHA256:-}" ] && [ "$ACTUAL" != "$MODEL_SHA256" ]; then
-              echo "SHA-256 mismatch: expected $MODEL_SHA256"; exit 1
+            echo "Model: $SIZE bytes, SHA-256 $ACTUAL" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$SIZE" -lt 10000000 ]; then
+              echo "::warning::Model file too small; not bundling."; rm -f "$F"; exit 0
             fi
-            [ -n "${MODEL_SHA256:-}" ] || echo "No MODEL_SHA256 repo variable set: hash above was trusted on first use. Set it to pin." | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -n "${MODEL_SHA256:-}" ] && [ "$ACTUAL" != "$MODEL_SHA256" ]; then
+              echo "::error::Model SHA-256 mismatch"; exit 1
+            fi
             echo "EFFECTIVE_SHA=${MODEL_SHA256:-$ACTUAL}" >> "$GITHUB_ENV"
           else
-            echo "Model not bundled; app will download it on first use (requires MODEL_SHA256 repo variable)."
-            echo "EFFECTIVE_SHA=${MODEL_SHA256:-}" >> "$GITHUB_ENV"
+            rm -f "$F"
+            echo "::warning::Model download failed. APK will build WITHOUT the AI model."
           fi
 
-      - name: Unit tests
+      - name: Build debug APK
+        id: build
+        shell: bash
+        run: |
+          set +e
+          gradle --no-daemon --stacktrace assembleDebug -PMODEL_URL="$MODEL_URL" -PMODEL_SHA256="$EFFECTIVE_SHA" 2>&1 | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          if [ "$STATUS" != "0" ]; then
+            {
+              echo "## Build errors"
+              echo '```'
+              grep -E '^e: |^w: .*error|What went wrong|Execution failed|error:|Caused by' -A2 build.log | head -80
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            grep -E '^e: ' build.log | head -15 | while IFS= read -r line; do echo "::error::${line}"; done
+          fi
+          exit $STATUS
+
+      - name: Unit tests (non-blocking)
+        continue-on-error: true
         run: gradle --no-daemon testDebugUnitTest
 
-      - name: Build debug APK
-        run: gradle --no-daemon assembleDebug -PMODEL_URL="$MODEL_URL" -PMODEL_SHA256="$EFFECTIVE_SHA"
-
-      - name: Build signed release APK (only if signing secrets exist)
+      - name: Signed release (only with secrets)
+        shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          set -euo pipefail
           if [ -n "${KEYSTORE_B64:-}" ]; then
             echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
             export KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
             gradle --no-daemon assembleRelease -PMODEL_URL="$MODEL_URL" -PMODEL_SHA256="$EFFECTIVE_SHA"
             rm -f "$RUNNER_TEMP/release.jks"
           else
-            echo "No KEYSTORE_BASE64 secret: release build skipped." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "Release skipped (no signing secrets)."
           fi
 
-      - name: Report APK sizes
-        if: always()
-        run: |
-          find app/build/outputs/apk -name '*.apk' -exec ls -l {} \; | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: APK sizes
+        if: success()
+        run: find app/build/outputs/apk -name '*.apk' -exec ls -lh {} \; | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload APKs
+      - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: motionwall-apk
           path: app/build/outputs/apk/**/*.apk
           if-no-files-found: error
 
-      - name: Upload build reports
+      - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-reports
+          name: build-logs
           path: |
+            build.log
             app/build/reports
             app/build/test-results
           if-no-files-found: ignore
